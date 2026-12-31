@@ -12,6 +12,7 @@ import {
 	String_fromCodePoint,
 	String_indexOf,
 	String_replace,
+	String_startsWith,
 	String_substring,
 	String_toLowerCase,
 	String_trim,
@@ -29,6 +30,11 @@ const URL_TOKEN = -5;
 const BACKSLASH = 0x5c;
 const LEFT_PAREN = 0x28;
 const RIGHT_PAREN = 0x29;
+const SEMICOLON = 0x3b;
+const LEFT_BRACKET = 0x5b;
+const RIGHT_BRACKET = 0x5d;
+const LEFT_BRACE = 0x7b;
+const RIGHT_BRACE = 0x7d;
 
 // Past the end of the text a character code is NaN, which is none of these.
 const isNewline = (c: number) => c === 0x0a || c === 0x0d || c === 0x0c;
@@ -124,7 +130,8 @@ function decodeEscapes(raw: string): string {
  * comments are skipped.
  */
 class CssTokenizer {
-	/** Where the token ends. */
+	/** Where the token is. */
+	start = 0;
 	private end = 0;
 	/** What a string or a URL holds, without its quotes or its `url(` and `)`. */
 	valueStart = 0;
@@ -156,6 +163,7 @@ class CssTokenizer {
 			} else break;
 			c = String_charCodeAt(css, i);
 		}
+		this.start = i;
 		if (i >= css.length) {
 			this.end = i;
 
@@ -262,14 +270,16 @@ function escapeUrl(url: string, quote: number): string {
 type CssEdits = {
 	/** A URL, or a `#` reference to an element. */
 	url(url: string, isImport: boolean): string;
+	/** What comes before a rule's `{`, if it has an attribute selector in it. */
+	selector(selector: string): string;
 };
 
 /**
- * Whether `css` may have something to edit: a URL is in one of these three,
- * which an escape can spell too. Most of what goes through here has none, and
- * this costs far less than tokenizing it.
+ * Whether `css` may have something to edit: a URL is in one of the first three,
+ * which an escape can spell too, and an attribute selector has a `[`. Most of
+ * what goes through here has none, and this costs far less than tokenizing it.
  */
-const mayNeedEdits = /url\(|image-set\(|@import|\\/i;
+const mayNeedEdits = /url\(|image-set\(|@import|[\\[]/i;
 
 export function cssMayNeedEdits(css: string): boolean {
 	return RegExp_exec(mayNeedEdits, css) !== null;
@@ -302,7 +312,20 @@ export function editCss(css: string, edits: CssEdits): string {
 	// a string is a URL. 0 is none, and an image-set() in another isn't valid
 	let depth = 0;
 	let imageSetDepth = 0;
+	// where the statement starts, or -1 before its first token
+	let statement = -1;
+	let maySelect = false;
+	let bracket = 0;
 	for (let type = token.next(); type !== EOF; type = token.next()) {
+		if (statement === -1) {
+			statement = token.start;
+			// other at-rules have no selector to match, and `[content]` in a
+			// `@supports` or a custom property may be the name of a grid line
+			maySelect =
+				type === AT_KEYWORD
+					? token.name === "scope"
+					: !String_startsWith(css, "--", statement);
+		}
 		switch (type) {
 			case AT_KEYWORD: {
 				const { name } = token;
@@ -314,7 +337,7 @@ export function editCss(css: string, edits: CssEdits): string {
 					// after a prefix, maybe, comes a URL that is a name and never loaded
 					type = token.next();
 					if (type === OTHER) type = token.next();
-					if (type === FUNCTION && token.name === "url") token.next();
+					if (type === FUNCTION && token.name === "url") type = token.next();
 				}
 				break;
 			}
@@ -341,6 +364,28 @@ export function editCss(css: string, edits: CssEdits): string {
 				break;
 			case URL_TOKEN:
 				editUrl(false);
+		}
+
+		if (type === LEFT_BRACKET || type === RIGHT_BRACKET) bracket = type;
+		else if (
+			type === LEFT_BRACE ||
+			type === RIGHT_BRACE ||
+			type === SEMICOLON
+		) {
+			// `a[href` with no `]` takes the block along, and what had a URL to
+			// edit in it is no selector
+			if (
+				type === LEFT_BRACE &&
+				maySelect &&
+				bracket === RIGHT_BRACKET &&
+				statement >= last
+			) {
+				const selector = String_substring(css, statement, token.start);
+				const edited = edits.selector(selector);
+				if (edited !== selector) replace(statement, token.start, edited);
+			}
+			statement = -1;
+			bracket = 0;
 		}
 	}
 

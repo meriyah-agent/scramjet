@@ -1,25 +1,30 @@
 /**
- * Attribute selectors over the page-visible DOM.
+ * Attribute selectors over the page-visible DOM, for `querySelector` and its
+ * kin and for the selectors in a stylesheet.
  *
  * A page cannot see `scramjet-attr-*`. Attribute selectors for rewritten
  * attributes instead match the author's value in the mirror, while ordinary
  * attributes keep native matching. This works inside selector lists and
  * functional pseudo-classes because each attribute selector is replaced in
- * place. Stylesheet selectors are outside this DOM API layer.
+ * place. A stylesheet's selectors can be read back, so the replacement has an
+ * inverse, {@link unrewriteAttributeSelectors}.
  *
  * https://drafts.csswg.org/selectors/#attribute-selectors
  */
 
 import {
+	MIRROR_PREFIX,
 	isInternalAttribute,
 	mayBeMirrored,
 	mirrorAttributeName,
-} from "@client/attributes";
+} from "@/shared/attributeNames";
 import {
 	Number_parseInt,
+	RegExp_exec,
 	String_charCodeAt,
 	String_fromCodePoint,
 	String_indexOf,
+	String_startsWith,
 	String_substring,
 	String_toLowerCase,
 } from "@/shared/snapshot";
@@ -139,14 +144,74 @@ function attributeName(body: string): {
 	return { name, start, end: i, namespaced };
 }
 
+/** What {@link matchPageValue} puts before the attribute selector it is given. */
+const BEFORE_ORIGINAL = ":not(:where(:not(";
+
+/** Whether an attribute selector's body ends in an `i` or `s` flag. */
+const hasFlag = /["'\s]\s*[is]\s*$/i;
+
+/**
+ * What matches `original`, an attribute selector whose brackets hold `body`,
+ * against the value the page sees, or null when `original` does.
+ */
+function matchPageValue(
+	original: string,
+	body: string,
+	inSheet: boolean
+): string | null {
+	const attribute = attributeName(body);
+	if (isInternalAttribute(attribute.name)) return NEVER;
+	const name = String_toLowerCase(attribute.name);
+	// `[xlink\:href]` doesn't find a namespaced attribute, and its mirror,
+	// which has no namespace, would be found
+	if (
+		attribute.namespaced ||
+		String_indexOf(name, ":") !== -1 ||
+		!mayBeMirrored(name)
+	) {
+		return null;
+	}
+
+	const mirrorName = mirrorAttributeName(name);
+	const test = String_substring(body, attribute.end);
+	// HTML has the value of `target` match in any case, under its own name only
+	// https://html.spec.whatwg.org/multipage/semantics-other.html#case-sensitivity-of-selectors
+	const flag =
+		name === "target" &&
+		String_indexOf(test, "=") !== -1 &&
+		!RegExp_exec(hasFlag, test)
+			? " i"
+			: "";
+	const mirror =
+		"[" +
+		String_substring(body, 0, attribute.start) +
+		mirrorName +
+		test +
+		flag +
+		"]";
+
+	// If a mirror exists, the live attribute is hidden by that mirror's value.
+	const live = `${original}:not([${mirrorName}])`;
+	if (!inSheet) return `:is(${live},${mirror})`;
+
+	// The same as "not neither", which takes longer to match. But `:is()`
+	// forgives an invalid selector in it, which has to take its rule along, and
+	// the `:where()` leaves one attribute to count towards specificity, as the
+	// author wrote.
+	return `${BEFORE_ORIGINAL}${live})):not(${mirror}))`;
+}
+
 /**
  * `selector` with internal attributes hidden and mirrored attributes matched
  * against their page-visible value. Null means the native selector is enough.
+ * One that goes into a stylesheet has to say so.
  */
-export function rewriteAttributeSelectors(selector: string): string | null {
+export function rewriteAttributeSelectors(
+	selector: string,
+	inSheet = false
+): string | null {
 	let out = "";
 	let last = 0;
-	let changed = false;
 	let quote = 0;
 
 	for (let i = 0; i < selector.length; i++) {
@@ -163,6 +228,12 @@ export function rewriteAttributeSelectors(selector: string): string | null {
 			quote = c;
 			continue;
 		}
+		if (c === 0x2f && String_charCodeAt(selector, i + 1) === 0x2a) {
+			const close = String_indexOf(selector, "*/", i + 2);
+			if (close === -1) break;
+			i = close + 1;
+			continue;
+		}
 		if (c !== 0x5b) continue;
 
 		const end = closingBracket(selector, i);
@@ -173,38 +244,47 @@ export function rewriteAttributeSelectors(selector: string): string | null {
 			i + 1,
 			end === -1 ? stop : stop - 1
 		);
-		const attribute = attributeName(body);
-		if (isInternalAttribute(attribute.name)) {
-			out += String_substring(selector, last, i) + NEVER;
+		const replacement = matchPageValue(`[${body}]`, body, inSheet);
+		if (replacement !== null) {
+			out += String_substring(selector, last, i) + replacement;
 			last = stop;
-			changed = true;
-		} else if (!attribute.namespaced) {
-			const name = String_toLowerCase(attribute.name);
-			// `[xlink\:href]` doesn't find a namespaced attribute, and its mirror,
-			// which has no namespace, would be found
-			if (String_indexOf(name, ":") === -1 && mayBeMirrored(name)) {
-				const mirrorName = mirrorAttributeName(name);
-				const original = String_substring(selector, i, stop);
-				const mirror =
-					"[" +
-					String_substring(body, 0, attribute.start) +
-					mirrorName +
-					String_substring(body, attribute.end) +
-					"]";
-				// An attribute selector tests the value visible to the page. If a
-				// mirror exists, the live attribute is hidden by that mirror's value.
-				// https://drafts.csswg.org/selectors/#attribute-selectors
-				out +=
-					String_substring(selector, last, i) +
-					`:is(${original}:not([${mirrorName}]),${mirror})`;
-				last = stop;
-				changed = true;
-			}
 		}
 		i = stop - 1;
 	}
 
-	if (!changed) return null;
+	return last === 0 ? null : out + String_substring(selector, last);
+}
+
+/**
+ * A sheet's `selector` as it was before {@link rewriteAttributeSelectors}. CSSOM
+ * serializes the original and its copy for the mirror alike, so what the
+ * original is replaced with now is what its replacement was serialized to.
+ */
+export function unrewriteAttributeSelectors(selector: string): string {
+	if (String_indexOf(selector, MIRROR_PREFIX) === -1) return selector;
+
+	let out = "";
+	let last = 0;
+	let start = String_indexOf(selector, BEFORE_ORIGINAL);
+	while (start !== -1) {
+		const from = start + BEFORE_ORIGINAL.length;
+		const end = closingBracket(selector, from);
+		const original = String_substring(selector, from, end);
+		const replacement = matchPageValue(
+			original,
+			String_substring(original, 1, original.length - 1),
+			true
+		);
+		let next = from;
+		if (
+			replacement !== null &&
+			String_startsWith(selector, replacement, start)
+		) {
+			out += String_substring(selector, last, start) + original;
+			last = next = start + replacement.length;
+		}
+		start = String_indexOf(selector, BEFORE_ORIGINAL, next);
+	}
 
 	return out + String_substring(selector, last);
 }

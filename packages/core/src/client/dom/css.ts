@@ -1,5 +1,9 @@
 import { cssMayNeedEdits } from "@/shared/editCss";
 import { rewriteCss, unrewriteCss } from "@rewriters/css";
+import {
+	rewriteAttributeSelectors,
+	unrewriteAttributeSelectors,
+} from "@/shared/selectors";
 import { ScramjetClient } from "@client/index";
 import {
 	Object_getOwnPropertyDescriptor,
@@ -19,6 +23,8 @@ import { mirrorAttributeName } from "@client/attributes";
 export default function (client: ScramjetClient, self: Self) {
 	const rewrite = (css: string) => rewriteCss(css, client.context, client.meta);
 	const unrewrite = (css: string) => unrewriteCss(css, client.context);
+	const rewriteSelector = (selector: string) =>
+		rewriteAttributeSelectors(selector, true) ?? selector;
 	const attrs = client.attributes;
 	const STYLE_MIRROR = mirrorAttributeName("style");
 
@@ -140,7 +146,11 @@ export default function (client: ScramjetClient, self: Self) {
 		)
 		@Returns("long")
 		addRule(selector?: string, style?: string, index?: number): number {
-			return super.addRule(selector, style ? rewrite(style) : style, index);
+			return super.addRule(
+				selector ? rewriteSelector(selector) : selector,
+				style ? rewrite(style) : style,
+				index
+			);
 		}
 
 		@Arguments("USVString")
@@ -162,6 +172,25 @@ export default function (client: ScramjetClient, self: Self) {
 			return unrewrite(super.cssText);
 		}
 	});
+
+	if ("CSSScopeRule" in self) {
+		// https://drafts.csswg.org/css-cascade-6/#the-cssscoperule-interface
+		client.Intercept(class extends CSSScopeRule {
+			@Type("CSSOMString?")
+			get start(): string | null {
+				const start = super.start;
+
+				return start === null ? start : unrewriteAttributeSelectors(start);
+			}
+
+			@Type("CSSOMString?")
+			get end(): string | null {
+				const end = super.end;
+
+				return end === null ? end : unrewriteAttributeSelectors(end);
+			}
+		});
+	}
 
 	// https://drafts.css-houdini.org/css-typed-om-1/#cssstylevalue
 	if ("CSSStyleValue" in self) {
@@ -461,7 +490,18 @@ export default function (client: ScramjetClient, self: Self) {
 		});
 	}
 
+	// https://drafts.csswg.org/cssom/#the-cssstylerule-interface
 	client.Intercept(class extends CSSStyleRule {
+		@Type("CSSOMString")
+		get selectorText(): string {
+			return unrewriteAttributeSelectors(super.selectorText);
+		}
+
+		@Type("CSSOMString")
+		set selectorText(value: string) {
+			super.selectorText = rewriteSelector(value);
+		}
+
 		@Type("CSSStyleProperties")
 		get style(): CSSStyleDeclaration {
 			return inlineStyle("CSSStyleProperties", super.style);

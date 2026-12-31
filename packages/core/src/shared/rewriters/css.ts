@@ -7,6 +7,10 @@ import {
 } from "@rewriters/url";
 import { ScramjetContext } from "@/shared";
 import { editCss } from "@/shared/editCss";
+import {
+	rewriteAttributeSelectors,
+	unrewriteAttributeSelectors,
+} from "@/shared/selectors";
 
 // https://drafts.csswg.org/css-values-4/#local-urls - a URL whose first
 // character is `#` is a reference to an element in the document that uses the
@@ -27,11 +31,14 @@ export function rewriteCss(
 
 			return rewriteUrl(url, context, meta, { encoding });
 		},
+		selector: (selector) =>
+			rewriteAttributeSelectors(selector, true) ?? selector,
 	});
 }
 
 export function unrewriteCss(css: string, context: ScramjetContext) {
 	return editCss(css, {
 		url: (url) => (isFragmentOnly(url) ? url : unrewriteUrl(url, context)),
+		selector: unrewriteAttributeSelectors,
 	});
 }
